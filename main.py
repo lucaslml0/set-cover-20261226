@@ -11,12 +11,17 @@ Python int used as a bitmask.  The solver works in three stages:
 2.  An upper bound from the greedy cover, improved by a beam search
     over uncovered masks (branching on the subsets that cover the
     rarest uncovered element, keeping the 64 masks with the fewest
-    elements left at each level).
+    elements left at each level; masks too large to finish within
+    the remaining levels are dropped while trimming the beam).
 3.  If the bounds do not meet, a depth-first decision search asks
     whether a cover with one subset fewer than the upper bound exists,
     then one fewer still, and so on.  It branches on the rarest
     uncovered element, prunes with the size and packing bounds, and
     memoises uncovered masks already shown to need more subsets.
+    Child masks are checked against the size bound and the memo in
+    the parent, so hopeless branches cost no recursive call, and
+    per-element tables are keyed by the element's single bit so the
+    hot loops need no bit_length() to find their branch element.
 
 Input is read from the only .in file in $MAKEFUN_INPUT_DIR (default
 /input) and the answer written to the same id in $MAKEFUN_OUTPUT_DIR
@@ -100,6 +105,12 @@ def solve_instance(universe_size, subsets):
             branches[element].append(negated)
             rest ^= lowest
     no_conflict = [~union for union in conflict]
+    # The same tables keyed by an element's single bit: the lowest set
+    # bit of a mask is then itself the lookup key.
+    no_conflict_by_bit = {1 << element: no_conflict[element]
+                          for element in range(universe_size)}
+    branches_by_bit = {1 << element: branches[element]
+                       for element in range(universe_size)}
 
     # Lower bound: a greedy packing of uncovered elements, no two of
     # which lie in a common subset, needs one subset per element.
@@ -134,8 +145,26 @@ def solve_instance(universe_size, subsets):
             upper = level
             break
         if len(next_states) > BEAM_WIDTH:
-            next_states = set(
-                sorted(next_states, key=int.bit_count)[:BEAM_WIDTH])
+            # Trim to the BEAM_WIDTH masks with the fewest elements
+            # left.  Counts lie in 0..universe_size, so bucketing by
+            # count replaces a sort; buckets are filled in set order,
+            # which keeps the same masks a stable sort would.  A mask
+            # larger than the biggest subsets that could still be
+            # taken (upper - 1 - level of them) can never finish in
+            # time to improve the upper bound, so it is dropped here
+            # instead of taking a beam slot.
+            cap = size_prefix[upper - 1 - level]
+            buckets = [[] for _ in range(universe_size + 1)]
+            for state in next_states:
+                count = state.bit_count()
+                if count <= cap:
+                    buckets[count].append(state)
+            trimmed = []
+            for bucket in buckets:
+                trimmed.extend(bucket)
+                if len(trimmed) >= BEAM_WIDTH:
+                    break
+            next_states = set(trimmed[:BEAM_WIDTH])
         states = next_states
     if upper == lower:
         return upper
@@ -145,41 +174,46 @@ def solve_instance(universe_size, subsets):
     # shown impossible for a mask.
     failed = {}
 
-    def can_cover(uncovered, k):
+    def can_cover(uncovered, k, count):
+        # count is uncovered.bit_count(), computed by the caller so
+        # the size bound can prune a child before recursing into it.
         if not uncovered:
             return True
-        if k == 0:
+        if k == 0 or count > size_prefix[k]:
             return False
-        if uncovered.bit_count() > size_prefix[k]:
-            return False
-        seen = failed.get(uncovered)
-        if seen is not None and seen >= k:
+        if failed.get(uncovered, -1) >= k:
             return False
         remaining = uncovered
         packing = 0
         while remaining:
-            element = (remaining & -remaining).bit_length() - 1
             packing += 1
             if packing > k:
                 return False
-            remaining &= no_conflict[element]
-        element = (uncovered & -uncovered).bit_length() - 1
+            remaining &= no_conflict_by_bit[remaining & -remaining]
+        branch_list = branches_by_bit[uncovered & -uncovered]
         if k == 1:
-            for negated in branches[element]:
+            for negated in branch_list:
                 if uncovered & negated == 0:
                     return True
             return False
-        for negated in branches[element]:
-            if can_cover(uncovered & negated, k - 1):
+        child_k = k - 1
+        child_cap = size_prefix[child_k]
+        for negated in branch_list:
+            child = uncovered & negated
+            child_count = child.bit_count()
+            if child_count > child_cap:
+                continue
+            if child and failed.get(child, -1) >= child_k:
+                continue
+            if can_cover(child, child_k, child_count):
                 return True
-        seen = failed.get(uncovered)
-        if seen is None or k > seen:
+        if k > failed.get(uncovered, -1):
             failed[uncovered] = k
         return False
 
     answer = upper
     for k in range(upper - 1, lower - 1, -1):
-        if can_cover(full, k):
+        if can_cover(full, k, universe_size):
             answer = k
         else:
             break
